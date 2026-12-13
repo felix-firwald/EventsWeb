@@ -1,81 +1,117 @@
-﻿using EventsWeb.Core.Entities;
+using EventsWeb.Core.Entities;
 using EventsWeb.Core.Enums;
 using EventsWeb.Core.Exceptions;
 using EventsWeb.Core.Interface;
+using EventsWeb.Services.DataAccess;
+using Microsoft.EntityFrameworkCore;
 
 namespace EventsWeb.Services.Services
 {
-    public sealed class BookingService : IBookingService
+    internal sealed class BookingService(AppDbContext context) : IBookingService
     {
-        private List<Booking> bookings { get; } = [];
-        private object locker { get; } = new();
-        private IEventService eventService { get; }
-        public BookingService(IEventService eventService)
-        {
-            this.eventService = eventService;
-        }
+        private static readonly SemaphoreSlim SeatChanges = new(1, 1);
+
         public async Task<Booking> CreateBookingAsync(Guid eventId)
         {
-            Booking booking;
-            lock (this.locker)
+            await SeatChanges.WaitAsync();
+            try
             {
-                Event result = this.eventService.GetById(eventId);
-                booking = new()
+                Event entity = await context.ActiveEvents.SingleOrDefaultAsync(entity => entity.Id == eventId) ?? throw new NotFoundException();
+                while (!entity.IsDeleted)
                 {
-                    Id = Guid.NewGuid(),
-                    EventId = eventId,
-                    CreatedAt = DateTime.UtcNow
-                };
-                if (result.TryReserveSeats())
-                {
-                    this.bookings.Add(booking);
+                    if (!entity.TryReserveSeats())
+                    {
+                        throw new NoAvailableSeatsException("No available seats for this event");
+                    }
+                    Booking booking = Booking.Create(eventId);
+                    context.Bookings.Add(booking);
+                    try
+                    {
+                        await context.SaveChangesAsync();
+                        return booking;
+                    }
+                    catch (DbUpdateConcurrencyException)
+                    {
+                        context.Entry(booking).State = EntityState.Detached;
+                        await context.Entry(entity).ReloadAsync();
+                    }
                 }
-                else
-                {
-                    throw new NoAvailableSeatsException("No available seats for this event");
-                }
+                throw new NotFoundException();
             }
-            return booking;
+            finally
+            {
+                SeatChanges.Release();
+            }
         }
 
         public async Task<Booking> GetBookingByIdAsync(Guid bookingId)
         {
-            Booking? result;
-            lock (this.locker)
-            {
-                result = this.bookings.SingleOrDefault(b => b.Id == bookingId);
-            }
-            if (result == null)
-            {
-                throw new NotFoundException();
-            }
-            return result;
+            return await context.Bookings.AsNoTracking().SingleOrDefaultAsync(booking => booking.Id == bookingId) ?? throw new NotFoundException();
         }
 
-        public async Task<IEnumerable<Booking>> GetPending()
-        {   
-            lock (this.locker)
-            {
-                return this.bookings.Where(b => b.Status == BookingStatus.Pending).ToArray();
-            }            
-        }
-
-        public async Task Confirm(Guid bookingId)
+        public async Task ConfirmAsync(Guid bookingId, CancellationToken cancellationToken = default)
         {
-            Booking result = await this.GetBookingByIdAsync(bookingId);     
-            lock (this.locker)
+            Booking booking = await this.GetTrackedBookingAsync(bookingId, cancellationToken);
+            if (booking.Status != BookingStatus.Pending)
             {
-                result.Confirm();
+                return;
+            }
+
+            bool eventExists = await context.ActiveEvents.AnyAsync(entity => entity.Id == booking.EventId, cancellationToken);
+            if (eventExists)
+            {
+                booking.Confirm();
+            }
+            else
+            {
+                booking.Reject();
+            }
+
+            try
+            {
+                await context.SaveChangesAsync(cancellationToken);
+            }
+            catch (DbUpdateConcurrencyException)
+            {
+                await context.Entry(booking).ReloadAsync(cancellationToken);
             }
         }
 
-        public async Task Reject(Guid bookingId)
+        public async Task RejectAsync(Guid bookingId, CancellationToken cancellationToken = default)
         {
-            Booking result = await this.GetBookingByIdAsync(bookingId);           
-            lock (this.locker)
+            await SeatChanges.WaitAsync(cancellationToken);
+            try
             {
-                result.Reject();
+                Booking booking = await this.GetTrackedBookingAsync(bookingId, cancellationToken);
+                while (booking.Status == BookingStatus.Pending)
+                {
+                    Event? entity = await context.ActiveEvents.SingleOrDefaultAsync(entity => entity.Id == booking.EventId, cancellationToken);
+                    booking.Reject();
+                    entity?.ReleaseSeats();
+                    try
+                    {
+                        await context.SaveChangesAsync(cancellationToken);
+                        return;
+                    }
+                    catch (DbUpdateConcurrencyException)
+                    {
+                        await context.Entry(booking).ReloadAsync(cancellationToken);
+                        if (entity is not null)
+                        {
+                            await context.Entry(entity).ReloadAsync(cancellationToken);
+                        }
+                    }
+                }
             }
+            finally
+            {
+                SeatChanges.Release();
+            }
+        }
+
+        private async Task<Booking> GetTrackedBookingAsync(Guid bookingId, CancellationToken cancellationToken)
+        {
+            return await context.Bookings.SingleOrDefaultAsync(booking => booking.Id == bookingId, cancellationToken) ?? throw new NotFoundException();
         }
     }
 }

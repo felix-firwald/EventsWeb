@@ -12,31 +12,26 @@ namespace EventsWeb.Core.Interface
         /// <summary>
         /// Get all events
         /// </summary>
-        public PaginatedResult<Event> GetEvents(PaginationRequestDto pagination, string? title = null, DateTime? from = null, DateTime? to = null);
+        public Task<PaginatedResult<Event>> GetEventsAsync(PaginationRequestDto pagination, string? title = null, DateTime? from = null, DateTime? to = null);
 
         /// <summary>
         /// Gets an event by its id if exists, otherwise throws <see cref="NotFoundException"/>
         /// </summary>
-        public Event GetById(Guid id);
+        public Task<Event> GetByIdAsync(Guid id);
 
         /// <summary>
         /// Creates new event
         /// </summary>
-        public void Create(CreateEventDto dto);
+        public Task<Event> CreateAsync(CreateEventDto dto);
 
         /// <summary>
         /// Updates existing event
         /// </summary>
-        public void Update(Event target, CreateEventDto dto);
+        public Task UpdateAsync(Guid id, CreateEventDto dto);
 
         /// <summary>
         /// Deletes existing event
         /// </summary>
-        public void Delete(Event entity);
-
-        /// <summary>
-        /// Check event exists
-        /// </summary>
-        public bool Exists(Guid id);
+        public Task DeleteAsync(Guid id);
     }
 }

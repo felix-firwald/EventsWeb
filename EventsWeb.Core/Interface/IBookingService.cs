@@ -11,17 +11,12 @@ namespace EventsWeb.Core.Interface
         /// <summary>
         /// Confirms booking
         /// </summary>
-        public Task Confirm(Guid bookingId);
+        public Task ConfirmAsync(Guid bookingId, CancellationToken cancellationToken = default);
 
         /// <summary>
         /// Rejects booking
         /// </summary>
-        public Task Reject(Guid bookingId);
-
-        /// <summary>
-        /// Gets pending bookings
-        /// </summary>
-        public Task<IEnumerable<Booking>> GetPending();
+        public Task RejectAsync(Guid bookingId, CancellationToken cancellationToken = default);
 
         /// <summary>
         /// Creates new <see cref="Booking"/> for the specified <see cref="Event"/> if last exists, otherwise throws a <see cref="NotFoundException"/> 

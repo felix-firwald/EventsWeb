@@ -1,124 +1,140 @@
-﻿using EventsWeb.Core.DTO;
+using EventsWeb.Core.DTO;
 using EventsWeb.Core.Entities;
 using EventsWeb.Core.Exceptions;
 using EventsWeb.Core.Interface;
+using EventsWeb.Services.DataAccess;
+using Microsoft.EntityFrameworkCore;
 using System.ComponentModel.DataAnnotations;
 
 namespace EventsWeb.Services.Services
 {
-    public sealed class EventService : IEventService
+    internal sealed class EventService(AppDbContext context) : IEventService
     {
-        /// <summary>
-        /// Source collection
-        /// </summary>
-        private List<Event> events { get; init; }
-        private object locker { get; } = new();
-        public EventService()
+        public async Task<Event> CreateAsync(CreateEventDto dto)
         {
-            this.events = [];
-        }
-        public void Create(CreateEventDto dto)
-        {
-            if (string.IsNullOrWhiteSpace(dto.Title))
+            (DateTime startAt, DateTime endAt) = ValidateEvent(dto);
+            if (dto.TotalSeats is null or <= 0)
             {
-                throw new ValidationException("Событие не может не содержать наименования");
+                throw new ValidationException("Количество мест должно быть больше нуля.");
             }
-            if (dto.StartAt >= dto.EndAt)
-            {
-                throw new ValidationException("Дата начала события не может быть больше даты окончания");
-            }
-            Event result = Event.Create(
-                dto.Title,
-                dto.Description,
-                dto.StartAt,
-                dto.EndAt,
-                dto.TotalSeats!.Value);
-            lock (this.locker)
-            {
-                this.events.Add(result);
-            }            
+
+            Event entity = Event.Create(dto.Title, dto.Description, startAt, endAt, dto.TotalSeats.Value);
+            context.Events.Add(entity);
+            await context.SaveChangesAsync();
+            return entity;
         }
 
-        public void Delete(Event entity)
+        public async Task<Event> GetByIdAsync(Guid id)
         {
-            lock (this.locker)
-            {
-                this.events.Remove(entity);
-            }
+            return await context.ActiveEvents.AsNoTracking().SingleOrDefaultAsync(entity => entity.Id == id)
+                ?? throw new NotFoundException();
         }
 
-        public Event GetById(Guid id)
+        public async Task<PaginatedResult<Event>> GetEventsAsync(
+            PaginationRequestDto pagination, string? title = null, DateTime? from = null, DateTime? to = null)
         {
-            Event? e;
-            lock (this.locker)
-            {
-                e = this.events.FirstOrDefault(e => e.Id == id);
-            }
-            if (e == null)
-            {
-                throw new NotFoundException();
-            }
-            return e;
-        }
-
-        public PaginatedResult<Event> GetEvents(PaginationRequestDto pagination, string? title = null, DateTime? from = null, DateTime? to = null)
-        {
-            IQueryable<Event> query = this.events.AsQueryable();
+            IQueryable<Event> query = context.ActiveEvents.AsNoTracking();
             if (!string.IsNullOrWhiteSpace(title))
             {
-                title = title.ToLower();
-                query = query.Where(e => e.Title.ToLower().Contains(title));
+                string search = title.ToLowerInvariant();
+                query = query.Where(entity => entity.Title.ToLower().Contains(search));
             }
             if (from.HasValue)
             {
-                query = query.Where(e => e.StartAt >= from);
+                DateTime start = ToUtc(from.Value);
+                query = query.Where(entity => entity.StartAt >= start);
             }
             if (to.HasValue)
             {
-                query = query.Where(e => e.EndAt <= to);
+                DateTime end = ToUtc(to.Value);
+                query = query.Where(entity => entity.EndAt <= end);
             }
-            
-            int commonCount;
-            Event[] events;
-            lock (this.locker)
+
+            int totalCount = await query.CountAsync();
+            Event[] events = await query
+                .OrderBy(entity => entity.StartAt)
+                .ThenBy(entity => entity.Id)
+                .Skip(pagination.SkipCount)
+                .Take(pagination.PageSize)
+                .ToArrayAsync();
+
+            return new PaginatedResult<Event>
             {
-                commonCount = query.Count();
-                events = query
-                    .Skip(pagination.SkipCount)
-                    .Take(pagination.PageSize)
-                    .ToArray();
-            }
-            PaginatedResult<Event> result = new()
-            {
-                TotalCount = commonCount,
+                TotalCount = totalCount,
                 CurrentPageNumber = pagination.CurrentPage,
                 CurrentPageSize = events.Length,
-                Entities = events,
+                Entities = events
             };
-            return result;
         }
 
-        public void Update(Event target, CreateEventDto dto)
+        public async Task UpdateAsync(Guid id, CreateEventDto dto)
         {
-            lock (this.locker)
+            (DateTime startAt, DateTime endAt) = ValidateEvent(dto);
+            await this.SaveEventChangeAsync(id, entity =>
             {
-                if (dto.StartAt >= dto.EndAt)
+                entity.Title = dto.Title;
+                entity.Description = dto.Description;
+                entity.StartAt = startAt;
+                entity.EndAt = endAt;
+            });
+        }
+
+        public Task DeleteAsync(Guid id)
+        {
+            return this.SaveEventChangeAsync(id, entity => entity.MarkDeleted());
+        }
+
+        private async Task SaveEventChangeAsync(Guid id, Action<Event> applyChange)
+        {
+            Event entity = await context.ActiveEvents.SingleOrDefaultAsync(entity => entity.Id == id) ?? throw new NotFoundException();
+
+            while (!entity.IsDeleted)
+            {
+                applyChange(entity);
+                try
                 {
-                    throw new ValidationException("Дата начала события не может быть после даты его окончания");
+                    await context.SaveChangesAsync();
+                    return;
                 }
-                target.Title = dto.Title;
-                target.Description = dto.Description;
-                target.StartAt = dto.StartAt;
-                target.EndAt = dto.EndAt;
-            }            
+                catch (DbUpdateConcurrencyException)
+                {
+                    await context.Entry(entity).ReloadAsync();
+                }
+            }
+
+            throw new NotFoundException();
         }
 
-        public bool Exists(Guid id)
+        private static (DateTime StartAt, DateTime EndAt) ValidateEvent(CreateEventDto dto)
         {
-            lock (this.locker)
+            if (string.IsNullOrWhiteSpace(dto.Title))
             {
-                return this.events.Exists(e => e.Id == id);
+                throw new ValidationException("Укажите название события.");
             }
+            if (dto.Title.Length > Event.MaxTitleLength)
+            {
+                throw new ValidationException($"Название события должно содержать не более {Event.MaxTitleLength} символов.");
+            }
+            if (dto.Description?.Length > Event.MaxDescriptionLength)
+            {
+                throw new ValidationException($"Описание события должно содержать не более {Event.MaxDescriptionLength} символов.");
+            }
+
+            DateTime startAt = ToUtc(dto.StartAt);
+            DateTime endAt = ToUtc(dto.EndAt);
+            if (startAt >= endAt)
+            {
+                throw new ValidationException("Дата окончания события должна быть позже даты начала.");
+            }
+
+            return (startAt, endAt);
+        }
+
+        private static DateTime ToUtc(DateTime value)
+        {
+            return value.Kind == DateTimeKind.Local
+                ? value.ToUniversalTime()
+                : DateTime.SpecifyKind(value, DateTimeKind.Utc);
         }
     }
 }
