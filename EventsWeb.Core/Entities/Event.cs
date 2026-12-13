@@ -1,9 +1,17 @@
 ﻿using System.ComponentModel.DataAnnotations;
+using System.Text.Json.Serialization;
 
 namespace EventsWeb.Core.Entities
 {
     public class Event
     {
+        public const int MaxTitleLength = 200;
+        public const int MaxDescriptionLength = 2000;
+
+        private Event()
+        {
+        }
+
         /// <summary>
         /// Represents unique ID of event
         /// </summary>
@@ -12,7 +20,7 @@ namespace EventsWeb.Core.Entities
         /// <summary>
         /// Represents
         /// </summary>
-        public string Title { get; set; }
+        public string Title { get; set; } = null!;
 
         /// <summary>
         /// Represents
@@ -38,6 +46,17 @@ namespace EventsWeb.Core.Entities
         /// Represents current available seats for booking
         /// </summary>
         public int AvailableSeats { get; set; }
+
+        [JsonIgnore]
+        public ICollection<Booking> Bookings { get; } = new List<Booking>();
+
+        [JsonIgnore]
+        public bool IsDeleted { get; private set; }
+
+        public void MarkDeleted()
+        {
+            this.IsDeleted = true;
+        }
 
         /// <summary>
         /// Creates new event

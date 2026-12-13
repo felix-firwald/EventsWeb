@@ -1,4 +1,5 @@
 ﻿using EventsWeb.Core.Enums;
+using System.Text.Json.Serialization;
 
 namespace EventsWeb.Core.Entities
 {
@@ -7,6 +8,10 @@ namespace EventsWeb.Core.Entities
     /// </summary>
     public sealed class Booking
     {
+        private Booking()
+        {
+        }
+
         /// <summary>
         /// Represents ID of entity
         /// </summary>
@@ -16,6 +21,9 @@ namespace EventsWeb.Core.Entities
         /// Represents ID of <see cref="Event"/>
         /// </summary>
         public Guid EventId { get; set; }
+
+        [JsonIgnore]
+        public Event Event { get; private set; } = null!;
 
         /// <summary>
         /// Represents current status of booking
@@ -32,6 +40,16 @@ namespace EventsWeb.Core.Entities
         /// and received one of the statuses (<see cref="BookingStatus.Confirmed"/> or <see cref="BookingStatus.Rejected"/>)
         /// </summary>
         public DateTime? ProcessedAt { get; set; }
+
+        public static Booking Create(Guid eventId)
+        {
+            return new Booking
+            {
+                Id = Guid.NewGuid(),
+                EventId = eventId,
+                CreatedAt = DateTime.UtcNow
+            };
+        }
 
         /// <summary>
         /// Confirms booking
