@@ -1,85 +1,75 @@
-﻿using EventsWeb.Core.Entities;
+using EventsWeb.Core.Enums;
 using EventsWeb.Core.Interface;
+using EventsWeb.Services.DataAccess;
+using Microsoft.EntityFrameworkCore;
 
 namespace EventsWeb.Api.Background
 {
-    public sealed class BookingBackgroundService : BackgroundService
+    public sealed class BookingBackgroundService(
+        ILogger<BookingBackgroundService> logger, IServiceScopeFactory scopeFactory) : BackgroundService
     {
-        private readonly SemaphoreSlim semaphore = new(1, 1);
-        private IBookingService bookingService { get; }
-        private IEventService eventService { get; }
-        private ILogger<BookingBackgroundService> logger { get; }
-        private TimeSpan pollingLatency { get; }
-        public BookingBackgroundService(ILogger<BookingBackgroundService> logger, IEventService eventService, IBookingService bookingService)
-        {
-            this.bookingService = bookingService;
-            this.eventService = eventService;
-            this.logger = logger;
-            this.pollingLatency = TimeSpan.FromSeconds(2);
-        }
+        private static readonly TimeSpan PollingInterval = TimeSpan.FromSeconds(2);
+
         protected override async Task ExecuteAsync(CancellationToken stoppingToken)
         {
-            this.logger.LogInformation("Бекграунд-сервис подтверждения бронирования запущен");
-            while (!stoppingToken.IsCancellationRequested)
-            {
-                try
-                {
-                    IEnumerable<Booking> pendingBookings = await this.bookingService.GetPending();
-                    if (pendingBookings.Any())
-                    {
-                        IEnumerable<Task> tasks = pendingBookings.Select(b => this.ProcessBookingAsync(b, stoppingToken));
-                        await Task.WhenAll(tasks);
-                    }
-                    else
-                    {
-                        await Task.Delay(this.pollingLatency, stoppingToken);
-                    }
-                }
-                catch (OperationCanceledException)
-                {
-                    break;
-                }
-                catch (Exception ex)
-                {
-                    this.logger.LogError(ex, "Ошибка выполнения подтверждения бронирований");
-                }
-            }
-            this.logger.LogInformation("Бекграунд-сервис подтверждения бронирования остановлен");
-        }
-        private async Task ProcessBookingAsync(Booking booking, CancellationToken stoppingToken)
-        {
-            await Task.Delay(this.pollingLatency, stoppingToken);
-            await this.semaphore.WaitAsync(stoppingToken);
-            Event? eventEntity = null;
+            logger.LogInformation("Фоновый сервис обработки бронирований запущен");
             try
             {
-                if (this.eventService.Exists(booking.EventId))
+                while (!stoppingToken.IsCancellationRequested)
                 {
-                    eventEntity = this.eventService.GetById(booking.EventId);
-                    await this.bookingService.Confirm(booking.Id);
-                }
-                else
-                {
-                    await this.bookingService.Reject(booking.Id);
-                    this.logger.LogWarning("Событие для бронирования {BookingId} было удалено", booking.Id);
+                    try
+                    {
+                        Guid[] pendingIds = await this.GetPendingIdsAsync(stoppingToken);
+                        if (pendingIds.Length > 0)
+                        {
+                            await Task.WhenAll(pendingIds.Select(id => this.ProcessBookingAsync(id, stoppingToken)));
+                            continue;
+                        }
+                    }
+                    catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
+                    {
+                        logger.LogError(ex, "Ошибка выполнения обработки бронирований");
+                    }
+
+                    await Task.Delay(PollingInterval, stoppingToken);
                 }
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                this.logger.LogError(ex, "Ошибка обработки бронирования {BookingId}", booking.Id);
-                await this.bookingService.Reject(booking.Id);
-                if (eventEntity != null)
-                {
-                    eventEntity.ReleaseSeats();
-                }
             }
             finally
             {
-                this.semaphore.Release();
+                logger.LogInformation("Фоновый сервис обработки бронирований остановлен");
+            }
+        }
+
+        private async Task<Guid[]> GetPendingIdsAsync(CancellationToken stoppingToken)
+        {
+            await using AsyncServiceScope scope = scopeFactory.CreateAsyncScope();
+            AppDbContext context = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+            return await context.Bookings
+                .Where(booking => booking.Status == BookingStatus.Pending)
+                .Select(booking => booking.Id)
+                .ToArrayAsync(stoppingToken);
+        }
+
+        private async Task ProcessBookingAsync(Guid bookingId, CancellationToken stoppingToken)
+        {
+            await Task.Delay(PollingInterval, stoppingToken);
+
+            try
+            {
+                await using AsyncServiceScope scope = scopeFactory.CreateAsyncScope();
+                IBookingService bookingService = scope.ServiceProvider.GetRequiredService<IBookingService>();
+                await bookingService.ConfirmAsync(bookingId, stoppingToken);
+            }
+            catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
+            {
+                logger.LogError(ex, "Ошибка обработки бронирования {BookingId}", bookingId);
+
+                await using AsyncServiceScope scope = scopeFactory.CreateAsyncScope();
+                IBookingService bookingService = scope.ServiceProvider.GetRequiredService<IBookingService>();
+                await bookingService.RejectAsync(bookingId, stoppingToken);
             }
         }
     }
